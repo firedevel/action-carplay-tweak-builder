@@ -2,95 +2,123 @@ name: Build Release ZIP
 
 on:
   workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: '编译分支'
+        required: false
+        default: 'main'
+        type: string
+
+      cache_toolchain:
+        description: '使用缓存工具链'
+        required: false
+        default: true
+        type: boolean
+
+      create_release:
+        description: '创建GitHub Release'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
-  build-release:
+  toolchain:
     runs-on: ubuntu-latest
-    
+    steps:
+      - name: Cache QNX Toolchain
+        if: ${{ inputs.cache_toolchain == true }}
+        uses: actions/cache@v4
+        with:
+          path: /tmp/qnx-toolchain-image.tar
+          key: qnx-toolchain
+
+      # 工具链准备：命中缓存则加载，否则浅克隆+构建
+      - name: Setup QNX Toolchain
+        run: |
+          if [ -f /tmp/qnx-toolchain-image.tar ]; then
+            echo "缓存命中，加载Docker镜像..."
+            docker load -i /tmp/qnx-toolchain-image.tar
+          else
+            echo "构建QNX工具链..."
+            git clone --depth 1 https://github.com/luka-dev/qnx65-armv7-toolchain /tmp/qnx-tc
+            cd /tmp/qnx-tc
+            ./host-scripts/qnx-run.sh build          # 构建 :8.5-full
+            docker image inspect qnx65-armv7-toolchain:latest >/dev/null 2>&1 \
+              || { echo "错误：工具链构建失败"; exit 1; }
+            docker save qnx65-armv7-toolchain:latest -o /tmp/qnx-toolchain-image.tar
+          fi
+          echo "QNX工具链就绪！"
+
+  build:
+    needs: toolchain
+    runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          repository: luka-dev/mib2q-carplay-rgi
+          ref: ${{ inputs.upstream_ref }}
+          fetch-depth: 1
 
-      # 🔧 步骤1：缓存QNX工具链镜像
-      - name: Cache QNX Toolchain Image
-        id: cache-toolchain
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld
+
+      - name: Cache QNX Toolchain
+        if: ${{ inputs.cache_toolchain == true }}
         uses: actions/cache@v4
         with:
-          path: /tmp/qnx-toolchain
-          key: qnx-toolchain-${{ hashFiles('qnx-toolchain-revision.txt') }}
-          fetch-depth: 1
-          restore-keys: |
-            qnx-toolchain-
+          path: /tmp/qnx-toolchain-image.tar
+          key: qnx-toolchain
 
-      # 步骤2：如果缓存未命中，构建工具链
-      - name: Build QNX Toolchain (if needed)
-        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+      # 工具链准备：命中缓存则加载，否则浅克隆+构建
+      - name: Setup QNX Toolchain
         run: |
-          echo "缓存未命中，开始构建QNX工具链..."
-          
-          # 克隆工具链仓库
-          git clone https://github.com/luka-dev/qnx65-armv7-toolchain /tmp/qnx-toolchain
-          cd /tmp/qnx-toolchain
-          
-          # 构建工具链（根据文档要求）
-          ./host-scripts/qnx-run.sh build
-          
-          # 验证构建成功
-          if [ ! -f "toolchain/build/mib2q-gcc-8.5.0/target/bin/qcc" ]; then
-            echo "错误：工具链构建失败"
+          if [ -f /tmp/qnx-toolchain-image.tar ]; then
+            echo "加载Docker镜像..."
+            docker load -i /tmp/qnx-toolchain-image.tar
+          else
             exit 1
           fi
+          echo "QNX工具链就绪！"
           
-          echo "QNX工具链构建完成！"
+      - name: Setup JDK 8
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '8'
 
-      # 步骤3：加载缓存镜像到Docker（关键步骤）
-      - name: Load Toolchain into Docker
-        run: |
-          # 从缓存目录加载到Docker
-          if [ -d "/tmp/qnx-toolchain" ]; then
-            cd /tmp/qnx-toolchain
-            
-            # 如果镜像文件存在，加载它
-            if [ -f "qnx-toolchain-image.tar" ]; then
-              docker load -i qnx-toolchain-image.tar
-              echo "已从缓存加载Docker镜像"
-            else
-              # 构建镜像并保存为tar文件供下次缓存
-              ./host-scripts/qnx-run.sh docker-build
-              docker save qnx65-armv7-toolchain:latest -o qnx-toolchain-image.tar
-              echo "已构建并保存Docker镜像"
-            fi
-          fi
-          
-          # 验证镜像可用
-          if ! docker image inspect qnx65-armv7-toolchain:latest >/dev/null 2>&1; then
-            echo "错误：Docker镜像加载失败"
-            exit 1
-          fi
-          
-          echo "QNX工具链镜像准备就绪！"
+      - name: Setup JAVA8_HOME
+        run: echo "JAVA8_HOME=${JAVA_HOME}" >> $GITHUB_ENV
 
-      # 步骤4：运行打包脚本
-      - name: Run Packaging Script
+      # 运行上游仓库的打包脚本
+      - name: Run Build Script
         run: |
-          echo "开始执行打包脚本..."
-          
-          # 确保脚本有执行权限
           chmod +x scripts/prepare_install.sh
-          
-          # 执行打包脚本
           ./scripts/prepare_install.sh
-          
-          # 显示生成的ZIP文件
-          echo "打包完成，生成的ZIP文件："
+          echo "打包完成："
           ls -la build/*.zip
 
-      # 步骤5：上传构建产物
-      - name: Upload Build Artifacts
+      # 上传产物到您的仓库
+      - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: mib2q-carplay-release-${{ github.sha }}
+          name: mib2q-${{ inputs.upstream_ref }}
           path: |
-            build/install_wireless_*.zip
-            build/build_info.txt
+            build/*.zip
           retention-days: 30
+          if-no-files-found: error
+
+      # 可选：发布到您自己的 Releases
+      - name: Create Release
+        if: ${{ inputs.create_release == true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: upstream-${{ inputs.upstream_ref }}
+          name: "mib2q @ ${{ inputs.upstream_ref }} #${{ github.run_number }}"
+          files: build/install_*.zip
+          body: |
+            检出引用：`${{ inputs.upstream_ref }}`
+            提交：${{ github.sha }}
