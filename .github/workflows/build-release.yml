@@ -1,0 +1,96 @@
+name: Build Release ZIP
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 🔧 步骤1：缓存QNX工具链镜像
+      - name: Cache QNX Toolchain Image
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: /tmp/qnx-toolchain
+          key: qnx-toolchain-${{ hashFiles('qnx-toolchain-revision.txt') }}
+          fetch-depth: 1
+          restore-keys: |
+            qnx-toolchain-
+
+      # 步骤2：如果缓存未命中，构建工具链
+      - name: Build QNX Toolchain (if needed)
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          echo "缓存未命中，开始构建QNX工具链..."
+          
+          # 克隆工具链仓库
+          git clone https://github.com/luka-dev/qnx65-armv7-toolchain /tmp/qnx-toolchain
+          cd /tmp/qnx-toolchain
+          
+          # 构建工具链（根据文档要求）
+          ./host-scripts/qnx-run.sh build
+          
+          # 验证构建成功
+          if [ ! -f "toolchain/build/mib2q-gcc-8.5.0/target/bin/qcc" ]; then
+            echo "错误：工具链构建失败"
+            exit 1
+          fi
+          
+          echo "QNX工具链构建完成！"
+
+      # 步骤3：加载缓存镜像到Docker（关键步骤）
+      - name: Load Toolchain into Docker
+        run: |
+          # 从缓存目录加载到Docker
+          if [ -d "/tmp/qnx-toolchain" ]; then
+            cd /tmp/qnx-toolchain
+            
+            # 如果镜像文件存在，加载它
+            if [ -f "qnx-toolchain-image.tar" ]; then
+              docker load -i qnx-toolchain-image.tar
+              echo "已从缓存加载Docker镜像"
+            else
+              # 构建镜像并保存为tar文件供下次缓存
+              ./host-scripts/qnx-run.sh docker-build
+              docker save qnx65-armv7-toolchain:latest -o qnx-toolchain-image.tar
+              echo "已构建并保存Docker镜像"
+            fi
+          fi
+          
+          # 验证镜像可用
+          if ! docker image inspect qnx65-armv7-toolchain:latest >/dev/null 2>&1; then
+            echo "错误：Docker镜像加载失败"
+            exit 1
+          fi
+          
+          echo "QNX工具链镜像准备就绪！"
+
+      # 步骤4：运行打包脚本
+      - name: Run Packaging Script
+        run: |
+          echo "开始执行打包脚本..."
+          
+          # 确保脚本有执行权限
+          chmod +x scripts/prepare_install.sh
+          
+          # 执行打包脚本
+          ./scripts/prepare_install.sh
+          
+          # 显示生成的ZIP文件
+          echo "打包完成，生成的ZIP文件："
+          ls -la build/*.zip
+
+      # 步骤5：上传构建产物
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mib2q-carplay-release-${{ github.sha }}
+          path: |
+            build/install_wireless_*.zip
+            build/build_info.txt
+          retention-days: 30
