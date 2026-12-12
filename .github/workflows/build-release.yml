@@ -25,32 +25,40 @@ jobs:
   toolchain:
     runs-on: ubuntu-latest
     steps:
-      - name: Cache QNX Toolchain
+      - name: Check QNX Toolchain
         if: ${{ inputs.cache_toolchain == true }}
-        uses: actions/cache@v4
+        id: cache-check
+        uses: actions/cache@v6
+        with:
+          path: /tmp/qnx-toolchain-image.tar
+          key: qnx-toolchain
+          lookup-only: true
+
+      # 工具链准备：命中缓存则加载，否则浅克隆+构建
+      - name: Setup QNX Toolchain
+        if: ${{ steps.cache-check.outputs.cache-hit != 'true' }}
+        run: |
+          echo "构建QNX工具链..."
+          git clone --depth 1 https://github.com/luka-dev/qnx65-armv7-toolchain /tmp/qnx-tc
+          cd /tmp/qnx-tc
+          ./host-scripts/qnx-run.sh build
+          docker image inspect qnx65-armv7-toolchain:latest >/dev/null 2>&1 \
+            || { echo "错误：工具链构建失败"; exit 1; }
+          docker save qnx65-armv7-toolchain -o /tmp/qnx-toolchain-image.tar
+          echo "QNX工具链就绪！"
+
+      - name: Save QNX Toolchain to Cache
+        if: ${{ inputs.cache_toolchain == true && steps.cache-check.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
         with:
           path: /tmp/qnx-toolchain-image.tar
           key: qnx-toolchain
 
-      # 工具链准备：命中缓存则加载，否则浅克隆+构建
-      - name: Setup QNX Toolchain
-        run: |
-          if [ -f /tmp/qnx-toolchain-image.tar ]; then
-            echo "缓存命中，跳过..."
-          else
-            echo "构建QNX工具链..."
-            git clone --depth 1 https://github.com/luka-dev/qnx65-armv7-toolchain /tmp/qnx-tc
-            cd /tmp/qnx-tc
-            ./host-scripts/qnx-run.sh build          # 构建 :8.5-full
-            docker image inspect qnx65-armv7-toolchain:latest >/dev/null 2>&1 \
-              || { echo "错误：工具链构建失败"; exit 1; }
-            docker save qnx65-armv7-toolchain:latest -o /tmp/qnx-toolchain-image.tar
-          fi
-          echo "QNX工具链就绪！"
-
   build:
     needs: toolchain
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -84,7 +92,7 @@ jobs:
           echo "QNX工具链就绪！"
           
       - name: Setup JDK 8
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '8'
@@ -95,6 +103,9 @@ jobs:
       # 运行上游仓库的打包脚本
       - name: Run Build Script
         run: |
+          docker tag qnx65-armv7-toolchain:latest qnx65-armv7-toolchain:8.5-full
+          docker tag qnx65-armv7-toolchain:latest qnx65-armv7-toolchain:8.5-rust
+          docker tag qnx65-armv7-toolchain:latest qnx65-armv7-toolchain:8.5-go
           chmod +x scripts/prepare_install.sh
           ./scripts/prepare_install.sh
           echo "打包完成："
@@ -117,7 +128,7 @@ jobs:
         with:
           tag_name: upstream-${{ inputs.upstream_ref }}
           name: "mib2q @ ${{ inputs.upstream_ref }} #${{ github.run_number }}"
-          files: build/install_*.zip
+          files: build/*.zip
           body: |
             检出引用：`${{ inputs.upstream_ref }}`
             提交：${{ github.sha }}
